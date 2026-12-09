@@ -1,0 +1,132 @@
+# Правила алертов по метрикам мониторинга.
+# Пороги согласованы с src/config.py (ALERT_*), чтобы код и алерты не разъезжались.
+groups:
+  - name: dz_monitoring_quality
+    rules:
+      - alert: ModelF1BelowThreshold
+        expr: dz_model_f1_score < 0.50
+        for: 1m
+        labels:
+          severity: critical
+          component: model_quality
+        annotations:
+          summary: "F1 модели ниже жёсткого минимума"
+          description: 'F1 по классу "bad" = {{ $value | printf "%.3f" }}, порог = 0.50 (baseline модели ~0.57).'
+
+      - alert: ModelF1Degradation
+        expr: >-
+          (dz_baseline_f1_score - dz_model_f1_score) > 0.05
+          and (dz_model_f1_score / dz_baseline_f1_score) < 0.90
+        for: 5m
+        labels:
+          severity: warning
+          component: model_quality
+        annotations:
+          summary: "F1 упал относительно baseline"
+          description: 'Текущий F1 = {{ $value | printf "%.3f" }}: падение более чем на 10% (и более 0.05) от baseline, посчитанного на чистом окне без дрифта (dz_baseline_f1_score).'
+
+      - alert: ModelRecallDrop
+        expr: dz_model_recall < 0.50
+        for: 5m
+        labels:
+          severity: warning
+          component: model_quality
+        annotations:
+          summary: "Recall по классу bad ниже 0.50"
+          description: 'Recall = {{ $value | printf "%.3f" }} — модель пропускает дефолты.'
+
+  - name: dz_monitoring_drift
+    rules:
+      - alert: DataDriftDetected
+        expr: dz_dataset_drift_detected == 1
+        for: 1m
+        labels:
+          severity: warning
+          component: data_drift
+        annotations:
+          summary: "Дрифт датасета обнаружен"
+          description: 'evidently зафиксировал дрифт: доля дрейфующих признаков = {{ $value | printf "%.2f" }} (флаг dataset drift).'
+
+      - alert: HighDataDriftShare
+        expr: dz_data_drift_share > 0.30
+        for: 1m
+        labels:
+          severity: warning
+          component: data_drift
+        annotations:
+          summary: "Высокая доля дрейфующих признаков"
+          description: 'Доля дрейфующих признаков = {{ $value | printf "%.3f" }} (порог 0.30).'
+
+      - alert: AgeFeatureDrifted
+        expr: dz_column_drift_detected{column="age"} == 1
+        for: 1m
+        labels:
+          severity: info
+          component: data_drift
+        annotations:
+          summary: "Признак age дрейфует"
+          description: 'Зафиксирован сдвиг возрастного распределения (в симуляции age += 5 лет).'
+
+      - alert: TargetDriftDetected
+        expr: dz_target_drift_detected == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: target_drift
+        annotations:
+          summary: "Дрифт целевой переменной"
+          description: 'Изменилось распределение классов class (симуляция: доля bad 0.30 -> 0.60).'
+
+  - name: dz_monitoring_fairness
+    rules:
+      - alert: FairnessDemographicParityViolation
+        expr: dz_fairness_demographic_parity_difference > 0.10
+        for: 1m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "Нарушение demographic parity по {{ $labels.sensitive }}"
+          description: 'DPD = {{ $value | printf "%.3f" }} (порог 0.10).'
+
+      - alert: FairnessDisparateImpactViolation
+        expr: dz_fairness_disparate_impact_ratio < 0.80
+        for: 1m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "Нарушено правило 80% (DIR) по {{ $labels.sensitive }}"
+          description: 'DIR = {{ $value | printf "%.3f" }} < 0.80 — доли положительных решений различаются более чем в 1.25 раза.'
+
+      - alert: FairnessEqualizedOddsViolation
+        expr: dz_fairness_equalized_odds_difference > 0.10
+        for: 1m
+        labels:
+          severity: warning
+          component: fairness
+        annotations:
+          summary: "Нарушение equalized odds по {{ $labels.sensitive }}"
+          description: 'EOD = {{ $value | printf "%.3f" }} (порог 0.10).'
+
+  - name: dz_monitoring_health
+    rules:
+      - alert: MonitoringStale
+        expr: time() - dz_monitoring_last_run_timestamp_seconds > 300
+        for: 1m
+        labels:
+          severity: warning
+          component: pipeline
+        annotations:
+          summary: "Мониторинг не обновлялся более 5 минут"
+          description: 'Последний успешный прогон был {{ $value | printf "%.0f" }} секунд назад.'
+
+      - alert: MonitoringExporterDown
+        expr: up{job="dz_monitoring"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: pipeline
+        annotations:
+          summary: "Экспортёр метрик недоступен"
+          description: "Prometheus не может скрейпить dz_monitoring уже 2 минуты."

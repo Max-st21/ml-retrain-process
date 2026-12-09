@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# секреты и локальные настройки
+.env
+.env.*
+
+# артефакты прогонов
+artifacts/
+reports/
+data/
+*.prom
+_*.log
+_*.txt

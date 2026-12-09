@@ -1,0 +1,21 @@
+# --- Ядро ---
+scikit-learn>=1.4
+lightgbm>=4.3
+pandas>=1.5
+numpy>=1.24
+
+# --- Мониторинг дрифта ---
+evidently>=0.7,<0.8
+
+# --- Fairness ---
+fairlearn>=0.10
+
+# --- Экспорт метрик в Prometheus ---
+prometheus-client>=0.20
+
+# --- Тесты ---
+pytest>=7
+
+# --- Опционально: стек Prometheus + Alertmanager ---
+# поднимается отдельно: docker compose -f deploy/docker-compose.yml up -d
+# (образы prom/prometheus, prom/alertmanager, prom/pushgateway — python-зависимостей не требуют)

@@ -1,0 +1,35 @@
+# Минимальная конфигурация Alertmanager.
+# По умолчанию алерты никуда не уходят (receiver "noop"), чтобы стек
+# поднимался без внешних зависимостей. Раскомментируйте нужный ресивер.
+route:
+  receiver: noop
+  group_by: [alertname, component]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: noop
+      group_wait: 5s
+
+receivers:
+  - name: noop
+
+  # Пример: webhook (например, в Telegram-бот или корпоративный чат)
+  # - name: webhook
+  #   webhook_configs:
+  #     - url: "http://host.docker.internal:9000/alerts"
+  #       send_resolved: true
+
+  # Пример: Slack
+  # - name: slack
+  #   slack_configs:
+  #     - api_url: "https://hooks.slack.com/services/XXX/YYY/ZZZ"
+  #       channel: "#ml-monitoring"
+  #       send_resolved: true
+
+inhibit_rules:
+  # Если экспортёр лежит — остальные алерты по нему не шумим
+  - source_matchers: [alertname="MonitoringExporterDown"]
+    target_matchers: [component=~"model_quality|data_drift|fairness"]
+    equal: []

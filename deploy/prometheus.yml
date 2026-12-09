@@ -1,0 +1,39 @@
+# Prometheus: скрейпит экспортёр метрик мониторинга (src/metrics_export.py)
+# и загружает правила алертов из alert_rules.yml.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: dz-monitoring
+    model: credit-g-lightgbm
+
+rule_files:
+  - /etc/prometheus/alert_rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # Экспортёр запускается на хосте: python -m src.pipeline serve
+  # В Docker Desktop (Windows/Mac) host.docker.internal резолвится из коробки,
+  # на Linux помогает extra_hosts в docker-compose.yml.
+  - job_name: dz_monitoring
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+        labels:
+          service: credit-g-lightgbm
+          env: local
+
+  # Вариант для batch-запусков через Pushgateway (--push-gateway)
+  - job_name: dz_monitoring_pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
