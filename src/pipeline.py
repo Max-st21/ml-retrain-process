@@ -13,7 +13,6 @@ import argparse
 import json
 import logging
 import time
-from pathlib import Path
 
 import pandas as pd
 
@@ -302,6 +301,85 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------- контур переобучения (MLOps)
+def cmd_drift_check(args: argparse.Namespace) -> int:
+    from . import retraining
+
+    payload = retraining.run_drift_check(scenario=args.scenario, build_html=not args.no_html)
+    drift_block = payload["drift"]
+    trigger = payload["trigger"]
+    print(f"Сценарий              : {payload['scenario']}")
+    print(
+        f"Дрейфующие признаки   : {drift_block.get('drifted_columns')}"
+        f"/{drift_block.get('total_columns')} (share={float(drift_block.get('drift_share', 0.0)):.2f})"
+    )
+    if drift_block.get("target_score") is not None:
+        print(f"PSI таргета           : {float(drift_block['target_score']):.3f}")
+    verdict = "ПЕРЕОБУЧАТЬ" if trigger["triggered"] else "переобучение не требуется"
+    print(f"Вердикт drift-гейта   : {verdict}")
+    for reason in trigger["reasons"]:
+        print(f"  - {reason}")
+    print(f"Вердикт сохранён      : {config.DRIFT_TRIGGER_PATH}")
+    return 0
+
+
+def cmd_retrain(args: argparse.Namespace) -> int:
+    from . import retraining
+
+    report = retraining.run_retraining(
+        force=args.force,
+        scenario=args.scenario,
+        backend=args.backend,
+        register=not args.no_register,
+        promote_stage=None if args.no_promote else args.stage,
+        log_to_mlflow=not args.no_mlflow,
+        train_on=args.train_on,
+    )
+    print(retraining.format_report(report))
+    print(f"Отчёт: {config.RETRAIN_REPORT_PATH}")
+    ok_statuses = {"registered", "trained_only", "skipped_no_drift"}
+    return 0 if report["status"] in ok_statuses else 1
+
+
+def cmd_ab_simulate(args: argparse.Namespace) -> int:
+    from . import ab_test
+
+    log = ab_test.RequestLog() if args.log is None else ab_test.RequestLog(path=args.log)
+    records = ab_test.simulate_requests(
+        n=args.n,
+        conversion_control=args.control_rate,
+        conversion_treatment=args.treatment_rate,
+        log=log,
+    )
+    control = [row for row in records if row["variant"] == ab_test.CONTROL]
+    treatment = [row for row in records if row["variant"] == ab_test.TREATMENT]
+    print(f"Записано запросов: {len(records)} -> {log.path}")
+    print(f"  control  : {len(control)}")
+    print(f"  treatment: {len(treatment)}")
+    return 0
+
+
+def cmd_ab_analyze(args: argparse.Namespace) -> int:
+    from . import ab_analysis, ab_test
+
+    records = ab_test.load_requests(args.log) if args.log else None
+    report = ab_analysis.analyse(records, alpha=args.alpha)
+    ab_analysis.save_report(report, args.out)
+    print(ab_analysis.format_report(report))
+    print(f"Отчёт: {args.out or config.AB_REPORT_PATH}")
+    if args.promote:
+        outcome = ab_analysis.promote_winner(report)
+        print(json.dumps(outcome, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_ab_serve(args: argparse.Namespace) -> int:
+    from . import ab_test
+
+    ab_test.run_server(host=args.host, port=args.port, debug=args.debug)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m src.pipeline",
@@ -322,6 +400,72 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--port", type=int, default=config.PROMETHEUS_PORT)
     serve_parser.add_argument("--interval", type=int, default=60, help="период прогона, секунд")
     serve_parser.set_defaults(func=cmd_serve)
+
+    drift_parser = subparsers.add_parser(
+        "drift-check", help="посчитать дрифт и вердикт drift-гейта"
+    )
+    drift_parser.add_argument(
+        "--scenario", default=config.LIVE_SCENARIO, choices=sorted(SCENARIO_TITLES)
+    )
+    drift_parser.add_argument("--no-html", action="store_true", help="без evidently HTML-отчёта")
+    drift_parser.add_argument("--verbose", action="store_true")
+    drift_parser.set_defaults(func=cmd_drift_check)
+
+    retrain_parser = subparsers.add_parser(
+        "retrain", help="AutoML -> quality gate -> регистрация версии в MLflow"
+    )
+    retrain_parser.add_argument("--force", action="store_true", help="игнорировать drift-гейт")
+    retrain_parser.add_argument(
+        "--scenario", default=config.LIVE_SCENARIO, choices=sorted(SCENARIO_TITLES)
+    )
+    retrain_parser.add_argument(
+        "--backend", default=None, choices=["pycaret", "sklearn"], help="AutoML-бэкенд"
+    )
+    retrain_parser.add_argument(
+        "--train-on", default="all", choices=["all", "reference", "current"], help="окно обучения"
+    )
+    retrain_parser.add_argument(
+        "--stage",
+        default=config.STAGE_STAGING,
+        choices=[config.STAGE_STAGING, config.STAGE_PRODUCTION],
+        help="в какую стадию промоутить версию",
+    )
+    retrain_parser.add_argument("--no-register", action="store_true", help="только обучить")
+    retrain_parser.add_argument("--no-promote", action="store_true", help="не менять стадию версии")
+    retrain_parser.add_argument("--no-mlflow", action="store_true", help="не логировать в MLflow")
+    retrain_parser.add_argument("--verbose", action="store_true")
+    retrain_parser.set_defaults(func=cmd_retrain)
+
+    ab_sim_parser = subparsers.add_parser(
+        "ab-simulate", help="сгенерировать синтетический журнал A/B-эксперимента"
+    )
+    ab_sim_parser.add_argument("--n", type=int, default=600, help="число запросов")
+    ab_sim_parser.add_argument("--control-rate", type=float, default=0.20)
+    ab_sim_parser.add_argument("--treatment-rate", type=float, default=0.24)
+    ab_sim_parser.add_argument("--log", type=str, default=None, help="путь к JSONL-журналу")
+    ab_sim_parser.add_argument("--verbose", action="store_true")
+    ab_sim_parser.set_defaults(func=cmd_ab_simulate)
+
+    ab_an_parser = subparsers.add_parser(
+        "ab-analyze", help="посчитать uplift, значимость и вердикт по эксперименту"
+    )
+    ab_an_parser.add_argument("--log", type=str, default=None, help="путь к JSONL-журналу")
+    ab_an_parser.add_argument("--alpha", type=float, default=config.AB_ALPHA)
+    ab_an_parser.add_argument("--out", type=str, default=None, help="куда сохранить отчёт")
+    ab_an_parser.add_argument(
+        "--promote", action="store_true", help="перевести победителя в Production"
+    )
+    ab_an_parser.add_argument("--verbose", action="store_true")
+    ab_an_parser.set_defaults(func=cmd_ab_analyze)
+
+    ab_serve_parser = subparsers.add_parser(
+        "ab-serve", help="поднять Flask A/B-роутер (Production vs Staging)"
+    )
+    ab_serve_parser.add_argument("--host", default=config.AB_ROUTER_HOST)
+    ab_serve_parser.add_argument("--port", type=int, default=config.AB_ROUTER_PORT)
+    ab_serve_parser.add_argument("--debug", action="store_true")
+    ab_serve_parser.add_argument("--verbose", action="store_true")
+    ab_serve_parser.set_defaults(func=cmd_ab_serve)
 
     return parser
 

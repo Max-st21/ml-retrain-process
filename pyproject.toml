@@ -1,0 +1,70 @@
+[project]
+name = "dz-monitoring"
+version = "0.1.0"
+description = "Мониторинг дрифта credit-g: Evidently, fairness, Prometheus, MLflow Model Registry, A/B"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+authors = [{ name = "dz-monitoring" }]
+keywords = ["mlops", "drift", "monitoring", "evidently", "mlflow", "airflow"]
+
+dependencies = [
+    # --- Ядро ---
+    "scikit-learn>=1.4,<2",
+    "lightgbm>=4.3,<5",
+    "pandas>=2.1,<3",
+    "numpy>=1.26,<2",
+    # --- Мониторинг дрифта ---
+    "evidently>=0.7,<0.8",
+    # --- Fairness ---
+    "fairlearn>=0.10",
+    # --- Экспорт метрик в Prometheus ---
+    "prometheus-client>=0.20",
+    # --- MLflow: трекинг, Model Registry, стадии Staging/Production ---
+    "mlflow>=2.16",
+    "scipy>=1.11",
+    # --- A/B-роутер (Production vs Staging) ---
+    "flask>=3.0",
+    # --- Конфигурация из .env ---
+    "python-dotenv>=1.0",
+]
+
+[project.scripts]
+dz-monitoring = "src.pipeline:main"
+dz-retrain-dag = "dags.retrain_dag:main"
+
+# ------------------------------------------------------------------ poetry
+[[tool.poetry.source]]
+# Зеркало PyPI: прямой pypi.org недоступен из этой сети.
+# Замените/удалите блок, если у вас работает https://pypi.org/simple/
+name = "tuna"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+priority = "primary"
+
+[tool.poetry]
+# Плоская раскладка: пакеты `src` и `dags` лежат в корне репозитория,
+# поэтому editable-установка добавляет корень проекта в sys.path.
+packages = [{ include = "src" }, { include = "dags" }]
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=7"
+ruff = ">=0.6"
+
+# Опциональные группы намеренно не объявлены (по аналогии с requirements.txt):
+# Poetry резолвит все объявленные группы в lock-файле, а pycaret/apache-airflow
+# конфликтуют с ядром (pycaret требует scikit-learn<1.6).
+#   poetry add --group automl pycaret
+#   poetry add --group orchestration "apache-airflow==2.9.3"
+# Без них работают sklearn-фолбэк AutoML и запуск DAG без Airflow
+# (`poetry run dz-retrain-dag --force`).
+
+# ------------------------------------------------------------------ инструменты
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["data", "artifacts", "reports", "logs", "mlruns", "dags"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]

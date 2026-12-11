@@ -1,0 +1,85 @@
+# Лаборатория для этапов 1-2 задания: Airflow DAG + PyCaret AutoML.
+#
+#   docker compose -f deploy/lab/docker-compose.yml build     # один раз (~5-10 мин)
+#   docker compose -f deploy/lab/docker-compose.yml up -d     # Airflow UI: http://localhost:8081
+#   docker compose -f deploy/lab/docker-compose.yml logs -f airflow
+#
+# Контейнер обращается к MLflow-серверу на хосте (порт 5000) — поэтому
+# регистрация версий и артефакты попадают в ту же БД artifacts/mlflow.db,
+# которую показывает `mlflow server` в браузере.
+#
+# Сервер надо поднимать с разрешённым хостом контейнера, иначе MLflow 3.x
+# отвечает 403 "Invalid Host header - possible DNS rebinding attack detected".
+# И с одним воркером: sqlite-бэкенд не поддерживает параллельную запись из
+# нескольких процессов, из-за чего runs/create висят до таймаута 120 с.
+#   mlflow server --host 0.0.0.0 --port 5000 --workers 1 \
+#     --allowed-hosts "host.docker.internal:5000,127.0.0.1:5000,localhost:5000"
+#
+# Airflow официально не поддерживается на Windows, поэтому DAG запускается
+# в Linux-контейнере (на Windows/macOS — через Docker Desktop).
+
+name: dz-lab
+
+services:
+  airflow:
+    build:
+      context: ../..
+      dockerfile: deploy/lab/Dockerfile
+    image: dz-monitoring-airflow:2.10.5
+    container_name: dz_airflow
+    command: standalone
+    working_dir: /opt/dz
+    environment:
+      # --- Airflow ---
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
+      # --- проект: код монтируется, а не ставится пакетом ---
+      PYTHONPATH: /opt/dz
+      # --- MLflow на хосте: mlflow server --host 0.0.0.0 --port 5000
+      #     --allowed-hosts "host.docker.internal:5000,127.0.0.1:5000,localhost:5000"
+      #     (без --allowed-hosts MLflow 3.x вернёт 403 Invalid Host header)
+      MLFLOW_TRACKING_URI: http://host.docker.internal:5000
+      # --- контур переобучения ---
+      DZ_AUTOML_BACKEND: pycaret
+      DZ_LIVE_SCENARIO: combined
+      DZ_AUTOML_TUNE_ITER: "5"
+    volumes:
+      - ../..:/opt/dz
+      - ../../dags:/opt/airflow/dags
+      - airflow_home:/opt/airflow
+    ports:
+      - "8081:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # A/B-роутер (этап 4). Живёт в том же образе, что и AutoML, потому что
+  # модель PyCaret при распаковке требует сам pycaret: на хосте (Python 3.12,
+  # pycaret не устанавливается) Staging-модель загрузить нельзя.
+  # Журнал запросов пишется в тот же каталог logs/ (bind-mount), поэтому
+  # `ab-analyze` на хосте читает его как обычно.
+  abserve:
+    build:
+      context: ../..
+      dockerfile: deploy/lab/Dockerfile
+    image: dz-monitoring-airflow:2.10.5
+    container_name: dz_abserve
+    working_dir: /opt/dz
+    entrypoint: ["python", "-m", "src.pipeline", "ab-serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      PYTHONPATH: /opt/dz
+      MLFLOW_TRACKING_URI: http://host.docker.internal:5000
+      DZ_AB_CONTROL_STAGE: Production
+      DZ_AB_TREATMENT_STAGE: Staging
+      DZ_AB_SPLIT_PCT: "20"
+    volumes:
+      - ../..:/opt/dz
+    ports:
+      - "8090:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  airflow_home:

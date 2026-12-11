@@ -1,8 +1,35 @@
-# ДЗ: мониторинг дрифта данных (credit-g + LightGBM)
+# Автоматическое переобучение ML-модели по data drift: Airflow → PyCaret → MLflow → Flask A/B
 
-Сквозной пример мониторинга продакшн-модели: обучение LightGBM на OpenML `credit-g`,
-симуляция дрифта данных, отчёт **Evidently**, **fairness** по атрибуту `sex`,
-экспорт метрик в **Prometheus** и правила алертов (Alertmanager).
+Сквозной **production-процесс** для модели кредитного скоринга (`credit-g`, LightGBM):
+ночная проверка data drift (**Evidently**: K-S, chi-square, PSI), автоматический запуск
+переобучения при превышении порога, отбор лучшей модели через **PyCaret** (AutoML) с
+логированием всех экспериментов в **MLflow**, регистрация версии в **Model Registry**
+(Staging → Production) и проверка качества на реальном трафике через **Flask A/B-роутер**
+со статистическим анализом (хи-квадрат, z-тест, t-тест) и метриками для
+**Prometheus**/**Alertmanager**.
+
+```
+   Airflow DAG `dz_credit_g_retraining`        (ежедневно 03:00 или по требованию)
+   ┌────────────────────────────────────────────────────────────────────────────────┐
+   │ monitor ──> check_drift ──> should_retrain ─┬──> retrain ──> verify            │
+   │ (Evidently)  (PSI/KS > порога)              └──> skip      (smoke-тест Staging) │
+   └──────────────────────────────────────┬─────────────────────────────────────────┘
+                                          v  drift > threshold
+         PyCaret AutoML: setup(log_experiment=True) → compare_models → tune_model
+                                          v
+              quality gate: F1 ≥ 0.60, ROC-AUC ≥ 0.75, ΔF1 ≤ 0.02 к baseline
+                                          v
+          MLflow run (params, CV-лидерборд, holdout, confusion matrix, lift) → Registry
+                                          v                                    Staging
+          Flask A/B-роутер: A = Production, B = Staging, доля трафика `split_pct`
+                                          v
+          `logs/ab_requests.jsonl` ──> ab-analyze (chi2 / z-test / t-test) ──> promote
+                                                                         Production
+```
+
+Базовый слой (сам мониторинг дрифта, Evidently-отчёты, fairness по `sex`, экспорт в
+Prometheus, правила алертов) сохранён полностью — именно его вердикт служит гейтом для
+переобучения:
 
 ```
 данные → LightGBM → скоринг reference/current → Evidently (дрифт) ┐
@@ -10,7 +37,37 @@
                                                 F1 / ROC-AUC    ┘
 ```
 
-## Что реализовано
+## Цель задания
+
+Научиться строить полный production-процесс автоматического переобучения ML-модели при
+обнаружении data drift, автоматического выбора лучшей модели с помощью PyCaret (AutoML),
+регистрации её в MLflow Registry и проверки её качества на реальных данных через A/B-тест
+с Flask-роутером. Текущий код и содержание репозитория сохранены — задание выполнено как
+дополнение к ним, по этапам.
+
+## Этапы работы: что и где сделано
+
+| Этап | Что реализовано | Где в проекте |
+| --- | --- | --- |
+| **1. Мониторинг data drift и запуск retraining** | Airflow DAG `dz_credit_g_retraining`: `monitor` (Evidently: K-S для числовых, chi-square для категориальных, PSI для таргета) → `check_drift` (вердикт в `reports/drift_trigger.json` + XCom) → `BranchPythonOperator` `should_retrain` → `retrain` или `skip`. Расписание `DZ_DAG_SCHEDULE` (`0 3 * * *`, ≥ 1 раза в сутки), запуск по требованию — `Trigger DAG` в UI или `python -m dags.retrain_dag --force` | `dags/retrain_dag.py`, `src/retraining.py` (`run_drift_check`, `evaluate_drift_trigger`), `src/drift.py` |
+| **2. AutoML с PyCaret** | `setup(log_experiment=True)` → `compare_models` по `AUTOML_PYCARET_CANDIDATES` (lightgbm, xgboost, rf, et, lr, dt; `fold=5`) → `tune_model` (`n_iter=10`) → `finalize_model`. Лучшая модель сохраняется вместе с препроцессором и подобранным порогом; таблица лидеров и гиперпараметры попадают в отчёт и MLflow. При отсутствии PyCaret автоматически работает sklearn-фолбэк (5-fold CV) | `src/automl.py` (`_search_pycaret`, `_search_sklearn`), `src/retraining.py` |
+| **3. Регистрация модели в MLflow** | MLflow run: параметры AutoML, CV- и holdout-метрики, confusion matrix, lift-кривая, `feature_importance`, артефакт модели (`serving_meta.json`). `register_model()` создаёт версию `dz_credit_g` в стадии **Staging** (+ алиас `staging`), `promote()` переводит в **Production** и архивирует предыдущую (+ алиас `production`) | `src/tracking.py`, `src/registry.py` |
+| **4. A/B-тест через Flask** | Детерминированное бакетирование `sha256(f"{user_id}:{salt}")[:8] % 100 < split_pct` (один пользователь всегда в одном варианте); эндпоинты `/predict`, `/stats`, `/model-info`, `/health`; журнал `logs/ab_requests.jsonl` хранит версию модели, фичи, `proba_bad`, `y_pred`, факт конверсии и `fallback`; доля трафика задаётся `DZ_AB_SPLIT_PCT` (20/30/50/70/80), стадии — `DZ_AB_CONTROL_STAGE`/`DZ_AB_TREATMENT_STAGE` | `src/ab_test.py` (`ABRouter`, `create_app`) |
+| **5. Сбор метрик и анализ** | `ab-analyze`: conversion rate, revenue и revenue-per-user, bad rate; хи-квадрат (категориальные метрики), z-тест пропорций (односторонний), t-тест Уэлча (выручка), значимость `p < DZ_AB_ALPHA`; вердикт `promote` / `keep` / `insufficient_data` → `reports/ab_report.json`; ML-метрики (accuracy, precision, recall, F1, ROC-AUC, confusion matrix) — в `reports/retrain_report.json`, MLflow и Prometheus `dz_*` | `src/ab_analysis.py`, `src/tracking.py`, `src/metrics_export.py` |
+
+## Чек-лист самопроверки
+
+| Пункт чек-листа | Статус | Чем подтверждается |
+| --- | --- | --- |
+| DAG-сенсор корректно отслеживает drift и только при `drift > threshold` инициирует retraining | ✅ | `evaluate_drift_trigger`: `share > DZ_DRIFT_GATE_SHARE` (0.30) \|\| `dataset_drift` \|\| `target_drift` (`DZ_DRIFT_TRIGGER_ON_TARGET`); иначе `status = "skipped_no_drift"` и модели не трогаются (`src/retraining.py`) |
+| PyCaret-автоматизация полностью без ручных шагов (`setup → compare_models → save_model`) | ✅ | `src/automl.py`: `setup(log_experiment=True)`, `compare_models`, `tune_model`, `finalize_model`; отсутствующие библиотеки отфильтровываются, при отсутствии PyCaret — `DZ_AUTOML_BACKEND=sklearn` |
+| Все эксперименты и параметры корректно логируются в MLflow | ✅ | `src/tracking.py`: params (бэкенд, кандидаты, фолды, тюнинг), CV-лидерборд, holdout- и baseline-метрики, графики, артефакт; PyCaret при `log_experiment=True` дополнительно пишет прогон каждого кандидата |
+| Новая модель попадает в Registry со всеми метриками и стадиями | ✅ | `registry.register_model()` → **Staging** + алиас `staging`; `registry.promote()` → **Production** + алиас `production`, предыдущая версия → `Archived`; метрики остаются в run, привязанном к версии |
+| Flask-роутер делит трафик правильно и логирует все заявки с указанием версии модели | ✅ | `assign_variant`/`bucket_of` (детерминированно, покрыто тестами на границах 0/100%), JSONL с `variant`, `model_version`, `proba_bad`, `y_pred`, `converted`, `fallback` |
+| Все метрики сверяются в едином log/report, есть business-контроль (accuracy, recall) | ✅ | `reports/retrain_report.json` (accuracy/precision/recall/F1/ROC-AUC + confusion matrix + причины отказа гейта), `reports/ab_report.json` (conversion/revenue/chi2/z/t), единый `logs/ab_requests.jsonl`, Prometheus `dz_*` + алерты |
+| Code versioning, оформление конфигов задано (лучше — через `.env`, отдельные параметры) | ✅ | git + Poetry (`pyproject.toml`, `poetry.lock`); все параметры контура — в `.env` (шаблон `.env.example`, чтение в `src/config.py` через `python-dotenv`) |
+
+## Что реализовано (карта кода)
 
 | Требование задания | Где в проекте |
 | --- | --- |
@@ -22,28 +79,89 @@
 | Fairness по `sex` | `src/fairness.py` (fairlearn `MetricFrame`, DPD/DIR/EOD) |
 | Экспорт F1 в Prometheus | `src/metrics_export.py` (`/metrics`, textfile, Pushgateway) |
 | Алерты | `deploy/alert_rules.yml` + `deploy/prometheus.yml` + `deploy/alertmanager.yml` |
+| Airflow DAG: drift → retrain | `dags/retrain_dag.py` (гейт по дрифту, ветвление, ретраи) |
+| AutoML + логирование в MLflow | `src/automl.py` (PyCaret / sklearn-фолбэк), `src/tracking.py` |
+| Model Registry: Staging → Production | `src/registry.py` (стадии + алиасы MLflow 3.x, промоушен) |
+| A/B-роутер Production vs Staging | `src/ab_test.py` (Flask: `/predict`, `/stats`, `/model-info`) |
+| Статистика A/B-теста | `src/ab_analysis.py` (хи-квадрат, z-тест, t-тест выручки) |
+| Отчёт о переобучении | `reports/retrain_report.json`, `reports/ab_report.json` |
 
 ## Установка
+
+Окружение собирается через **Poetry**: зависимости и их версии зафиксированы в
+`pyproject.toml` и `poetry.lock`.
 
 ```bash
 git clone https://github.com/Max-st21/ml-retrain-process.git
 cd ml-retrain-process
+poetry install --with dev     # dev-группа: pytest + ruff; .venv создаётся в проекте
+poetry run pytest -q          # 60 тестов
+```
+
+Пакет ставится в editable-режиме, поэтому кроме `poetry run python -m src.pipeline`
+доступны консольные команды:
+
+```bash
+poetry run dz-monitoring --help      # CLI: train/run/drift-check/retrain/ab-*
+poetry run dz-retrain-dag --force    # прогон тасков DAG без Airflow
+```
+
+Альтернатива без Poetry (используется `requirements.txt`):
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate        # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 ```
+
+Опциональные `pycaret` (AutoML-бэкенд) и `apache-airflow` (оркестрация) намеренно
+не входят в lock-файл — они конфликтуют с ядром и ставятся отдельно:
+`poetry add --group automl pycaret`, `poetry add --group orchestration apache-airflow==2.9.3`.
+
+В `pyproject.toml` объявлен источник с `priority = "primary"` — зеркало PyPI
+(`https://pypi.tuna.tsinghua.edu.cn/simple`), потому что прямой `pypi.org` в текущей
+сети недоступен. Если у вас `pypi.org` работает — удалите блок `[[tool.poetry.source]]`
+и выполните `poetry lock --no-update` (или просто `poetry lock`).
 
 Первый запуск сам скачивает `credit-g` с OpenML в `data/credit_g.csv` (нужен интернет).
 Папки `data/`, `artifacts/`, `reports/` в репозиторий не коммитятся — они создаются при прогоне.
 
-Версии, на которых всё проверено: Python 3.12, `evidently 0.7.23`, `scikit-learn 1.9.1`,
-`lightgbm 4.6.0`, `fairlearn 0.15.0`, `prometheus-client 0.20+`.
+Версии, на которых всё проверено (Python 3.12.2, `poetry.lock`): `scikit-learn 1.10.0`,
+`lightgbm 4.7.0`, `pandas 2.3.3`, `numpy 1.26.4`, `mlflow 3.18.1`, `evidently 0.7.23`,
+`fairlearn 0.15.0`, `prometheus-client 0.26.0`, `scipy 1.17.1`, `flask 3.1.3`,
+`pytest 9.2.0`, `ruff 0.17.6`.
 
-## Быстрый старт
+## Быстрый старт: полный контур
+
+```bash
+cp .env.example .env                              # 1) параметры контура (опционально, есть дефолты)
+poetry run python -m src.pipeline train           # 2) базовая модель (A) + baseline-метрики
+poetry run python -m src.pipeline drift-check     # 3) drift-гейт -> reports/drift_trigger.json
+poetry run python -m src.pipeline retrain --force # 4) AutoML -> quality gate -> Staging в Registry
+poetry run python -m src.pipeline ab-serve --port 8080   # 5) Flask-роутер (отдельный терминал)
+poetry run python -m src.pipeline ab-simulate --n 800    # 6) трафик в журнал (или реальные запросы)
+poetry run python -m src.pipeline ab-analyze --promote   # 7) статистика -> reports/ab_report.json
+poetry run python -m dags.retrain_dag --force            # либо весь DAG без Airflow
+```
+
+## Быстрый старт: мониторинг (базовый контур)
 
 ```bash
 python -m src.pipeline train                 # обучение + baseline-метрики
 python -m src.pipeline run --retrain         # полный цикл: дрифт + fairness + отчёты
 python -m src.pipeline run --textfile artifacts/dz_monitoring.prom   # + textfile для Prometheus
 python -m src.pipeline serve --port 8000 --interval 60               # HTTP-экспортёр /metrics
+```
+
+Production-контур (переобучение по дрифту, Model Registry, A/B):
+
+```bash
+python -m src.pipeline drift-check                                # drift-гейт -> reports/drift_trigger.json
+python -m src.pipeline retrain --force                            # гейт -> AutoML -> quality gate -> Staging
+python -m src.pipeline ab-simulate --n 800                        # синтетический трафик в журнал A/B
+python -m src.pipeline ab-analyze                                 # статистика -> reports/ab_report.json
+python -m src.pipeline ab-serve --port 8080                       # A/B-роутер Production vs Staging
+python -m dags.retrain_dag --force                                # DAG без Airflow (локальный прогон тасков)
 ```
 
 Результаты прогона:
@@ -221,16 +339,214 @@ docker compose -f deploy/docker-compose.yml up -d        # 2) Prometheus + Alert
 * Alertmanager: http://localhost:9093 — сработавшие уведомления;
 * проверка правил: `promtool check rules deploy/alert_rules.yml`.
 
+## Production-контур: drift → retrain → A/B
+
+```
+drift-check ──> drift_trigger.json ──┐
+                                     ├─(triggered?)─> AutoML ──> quality gate ──> MLflow
+Airflow DAG (расписание / --force) ──┘                    │                        │
+                                                          └─(провал)─> skip      Staging
+                                                                                 │ A/B 20%
+                                                            Production <── ab-analyze
+```
+
+Модули: `src/retraining.py` (оркестрация и гейты), `src/automl.py` (поиск модели),
+`src/tracking.py` (MLflow-логирование), `src/registry.py` (Model Registry и serving),
+`src/ab_test.py` (роутер), `src/ab_analysis.py` (статистика), `dags/retrain_dag.py` (DAG).
+
+### 1. Гейт по дрифту
+
+`retraining.run_drift_check()` прогоняет Evidently на production-окне
+(`config.LIVE_SCENARIO`) и пишет вердикт в `reports/drift_trigger.json`
+(`config.DRIFT_TRIGGER_PATH`) — это же содержимое Airflow передаёт через XCom.
+
+Переобучение запускается, если сработал хотя бы один критерий
+(`retraining.evaluate_drift_trigger`):
+
+| Критерий | Порог | Переменная |
+| --- | --- | --- |
+| доля дрейфующих признаков | `> DZ_DRIFT_GATE_SHARE` (0.30) | `config.DRIFT_GATE_SHARE` |
+| дрифт датасета (Evidently) | `dataset_drift == True` | — |
+| дрифт таргета (PSI) | `target_drift == True` | `DZ_DRIFT_TRIGGER_ON_TARGET` |
+
+Без вердикта (`reports/drift_trigger.json` отсутствует) гейт считается закрытым —
+пайплайн отвечает `status = "skipped_no_drift"` и модели не трогает.
+
+### 2. AutoML
+
+`automl.search()` перебирает кандидатов и возвращает `AutoMLResult`
+(лучшая модель, метрики на holdout, таблица лидеров, время поиска):
+
+* `DZ_AUTOML_BACKEND=pycaret` — `compare_models` по `AUTOML_PYCARET_CANDIDATES`
+  (lightgbm, xgboost, rf, et, lr, dt) с `fold=AUTOML_FOLD`, затем `tune_model`
+  (`AUTOML_TUNE_ITER`); отсутствующие библиотеки отфильтровываются;
+* `DZ_AUTOML_BACKEND=sklearn` (или pycaret не установлен) — 5-fold CV по
+  `AUTOML_SKLEARN_CANDIDATES`, победитель дообучается на всём окне;
+* метрика отбора — `DZ_AUTOML_METRIC` (`F1` по умолчанию, класс `bad` — positive).
+
+### 3. Quality gate
+
+`retraining.evaluate_quality_gate(candidate_metrics, baseline_metrics)` — модель
+регистрируется только если она проходит оба условия:
+
+* `F1 >= DZ_MODEL_GATE_MIN_F1` (0.60) и `ROC-AUC >= DZ_MODEL_GATE_MIN_ROC_AUC` (0.75);
+* просадка F1 к baseline-метрикам модели A (`artifacts/baseline_metrics.json`) не больше
+  `DZ_MODEL_GATE_MAX_F1_DROP` (0.02).
+
+Провал гейта не ломает DAG: таск завершается отчётом `status = "rejected_quality_gate"`,
+в `reports/retrain_report.json` сохраняются причины отказа и метрики кандидата.
+
+### 4. MLflow и Model Registry
+
+* по умолчанию трекинг — локальный sqlite `artifacts/mlflow.db`
+  (`MLFLOW_TRACKING_URI`, эксперимент `MLFLOW_EXPERIMENT`), сервер не нужен;
+* в run логируются параметры AutoML, метрики (CV, holdout, baseline), матрица
+  ошибок, lift-кривая, `feature_importance` и артефакт модели (`serving_meta.json`
+  с порогом, списком признаков и версией);
+* `registry.register_model()` создаёт версию `MLFLOW_REGISTERED_MODEL` в стадии
+  **Staging** и дублирует её алиасом `staging` (нужно для MLflow 3.x, где legacy
+  stages объявлены устаревшими);
+* `registry.promote(version, STAGE_PRODUCTION)` переводит версию в **Production**,
+  архивную предыдущую и переключает алиас `production` — одна операция, обратимая
+  указанием конкретной версии;
+* `registry.load_serving_model(stage)` собирает `ServingModel` (модель + препроцессор
+  + порог) прямо из Registry, поэтому роутер не зависит от локальных pickle-файлов.
+
+### 5. Airflow DAG
+
+`dags/retrain_dag.py` — DAG `dz_credit_g_retraining` (расписание `DZ_DAG_SCHEDULE`,
+по умолчанию `0 3 * * *`, `catchup=false`, 2 ретрая по 5 минут):
+
+| Таск | Что делает |
+| --- | --- |
+| `monitor` | Evidently-прогон production-окна, метрики и сводка |
+| `check_drift` | вердикт гейта → `reports/drift_trigger.json` (+ XCom) |
+| `should_retrain` | `BranchPythonOperator`: `retrain` или `skip` |
+| `retrain` | AutoML → quality gate → регистрация в Staging |
+| `verify` | smoke-проверка Staging-модели (`predict_proba` на пробе) |
+| `skip` | фиксирует в логе, что переобучение не требуется |
+
+Если Airflow не установлен, модуль остаётся импортируемым (`dag = None`), а
+`python -m dags.retrain_dag --force` прогоняет таски последовательно в одном
+процессе — это же используется в тестах.
+
+#### Запуск DAG в контейнере (Airflow + PyCaret)
+
+Airflow официально не поддерживается на Windows, а PyCaret 3.3.2 требует
+`pandas<2.2` / `scipy<=1.11.4` / `matplotlib<3.8` (в основном venv `pandas 2.3`),
+поэтому лаборатория этапов 1-2 собрана отдельным образом:
+
+```powershell
+docker compose -f deploy/lab/docker-compose.yml build    # один раз: Airflow 2.10.5 + PyCaret 3.3.2 (Python 3.11)
+docker compose -f deploy/lab/docker-compose.yml up -d    # UI: http://localhost:8081
+docker compose -f deploy/lab/docker-compose.yml logs -f airflow   # пароль admin
+```
+
+Репозиторий монтируется в `/opt/dz` и попадает в `sys.path` через `PYTHONPATH`
+(пакетом проект не ставится, чтобы не тянуть `flask>=3` в Airflow),
+`MLFLOW_TRACKING_URI=http://host.docker.internal:5000` смотрит в `mlflow server`
+на хосте, а `DZ_AUTOML_BACKEND=pycaret` включает PyCaret-ветку в таске `retrain`.
+Состав образа — `deploy/lab/requirements-lab.txt`, пошаговый сценарий показа — `DEMO.md`.
+
+### 6. A/B-роутер
+
+```bash
+python -m src.pipeline ab-serve --port 8080        # Flask: Production vs Staging
+```
+
+Если модели обучались PyCaret'ом (контейнер `deploy/lab`), роутер поднимается там же —
+пайплайн PyCaret требует `pycaret` при распаковке:
+
+```powershell
+docker compose -f deploy/lab/docker-compose.yml up -d abserve   # http://localhost:8090
+```
+
+| Эндпоинт | Назначение |
+| --- | --- |
+| `GET /health` | живость + какие модели загружены |
+| `GET /model-info` | версии/стадии control и treatment, доля трафика |
+| `POST /predict` | `{"user_id": "...", <признаки>}` → `{variant, proba_bad, y_pred, model_version}` |
+| `GET /stats` | сводка по журналу запросов |
+| `POST /admin/split` | `{"split_pct": 50}` — меняет долю treatment на лету (без рестарта) |
+
+Распределение трафика детерминированное: `sha256(f"{user_id}:{DZ_AB_SALT}")[:8] % 100`
+сравнивается с `DZ_AB_SPLIT_PCT` — один и тот же пользователь всегда попадает в один
+и тот же вариант, а смена соли перезапускает эксперимент. Если Staging-версии нет
+(или её не удалось загрузить), запрос обслуживается control-моделью, а в журнал
+пишется `fallback: true` — деградации доступности нет.
+
+Каждый запрос дописывается в JSONL `logs/ab_requests.jsonl` (`config.AB_REQUEST_LOG`): время, `user_id`,
+вариант, входные фичи (`features`), вероятность, предсказание, порог, версия модели, `latency_ms`,
+факт fallback и (если известен) факт конверсии. Приложение — фабрика `create_app(router=...)`,
+поэтому в тестах роутер собирается на заглушках без MLflow.
+
+### 7. Статистика эксперимента
+
+```bash
+python scripts/ab_traffic.py --n 1200              # реальные запросы к ab-serve (версии из Registry)
+python -m src.pipeline ab-simulate --n 800         # синтетический трафик (для демо)
+python -m src.pipeline ab-analyze                  # -> reports/ab_report.json
+```
+
+`scripts/ab_traffic.py` шлёт настоящие HTTP-запросы в `/predict` по данным credit-g
+(`--mode fixed` — ставки конверсии, `--mode truth` — фактическая метка датасета).
+На таком журнале `ab-analyze --promote` может реально перевести версию в Production,
+потому что записи ссылаются на настоящие версии Model Registry.
+
+`ab_analysis.analyse()` сравнивает варианты по конверсии (основная метрика) и выручке:
+
+| Тест | Что проверяет |
+| --- | --- |
+| хи-квадрат | независимость конверсии от варианта (`scipy.stats.chi2_contingency`) |
+| z-тест пропорций | односторонний тест на рост конверсии в treatment |
+| t-тест Уэлча | разница средней выручки на пользователя (`AB_CONVERSION_VALUE`) |
+
+Решение принимается по порядку: `insufficient_data` (в любом варианте меньше
+`DZ_AB_MIN_SAMPLES` запросов) → `keep` (p ≥ `DZ_AB_ALPHA`) → `keep` (относительный
+прирост меньше `DZ_AB_MIN_UPLIFT_REL`) → `promote`. `promote_winner(report)` переводит
+Staging-версию в Production через `registry.promote`, то есть финальный шаг
+замыкает контур: дрифт → переобучение → регистрация → онлайн-эксперимент → промоушен.
+Промоушен срабатывает только для версий Model Registry: синтетический журнал
+(`ab-simulate`) помечает запросы версией `simulated`, и `ab-analyze --promote`
+возвращает `promoted: false`, не трогая реестр.
+
+### 8. Конфигурация
+
+Все параметры контура вынесены в переменные окружения и читаются в `src/config.py`,
+шаблон — `.env.example` (копируется в `.env`, `python-dotenv` подхватывает автоматически):
+
+* `DZ_LIVE_SCENARIO`, `DZ_DRIFT_GATE_SHARE`, `DZ_DRIFT_TRIGGER_ON_TARGET` — гейт;
+* `DZ_AUTOML_*` — бэкенд, метрика, число фолдов и итераций тюнинга;
+* `DZ_MODEL_GATE_*` — минимальные F1/ROC-AUC и допустимая просадка;
+* `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT`, `MLFLOW_REGISTERED_MODEL` — трекинг;
+* `DZ_AB_SPLIT_PCT`, `DZ_AB_SALT`, `DZ_AB_HOST`, `DZ_AB_PORT`, `DZ_AB_*_STAGE` — роутер;
+* `DZ_AB_ALPHA`, `DZ_AB_MIN_SAMPLES`, `DZ_AB_MIN_UPLIFT_REL`, `DZ_AB_CONVERSION_VALUE` — статистика;
+* `DZ_DAG_*` — id, расписание, catchup, ретраи и владелец DAG.
+
 ## Тесты
 
 ```bash
 python -m pytest -q
 ```
 
-37 тестов, ~11 секунд: схема и кастинг признаков, сценарии дрифта, парсинг результата
+60 тестов, ~15 секунд: схема и кастинг признаков, сценарии дрифта, парсинг результата
 Evidently (оба направления решений — p-value и PSI), fairness-разрывы на
 детерминированном примере, публикация метрик и textfile, форматирование сводки и CLI.
-Тесты не ходят в сеть и не обучают модель (фикстуры — `tests/conftest.py`).
+Отдельный файл `tests/test_mlops.py` (23 теста) покрывает production-контур:
+
+* детерминированность бакетов A/B (`bucket_of`, `assign_variant`, границы 0/100%);
+* роутер: скоринг и запись JSONL, fallback на control при недоступном Staging,
+  ошибка при полном отсутствии моделей, Flask-эндпоинты `/health`, `/predict`, `/stats`;
+* статистика: `promote` на явном выигрыше, `keep` без разницы, `insufficient_data`
+  на малой выборке, пустой журнал, сохранение отчёта, пропуск промоушена для
+  синтетической версии `simulated`;
+* гейты: drift-триггер по доле дрейфующих колонок и по чистому окну, quality gate
+  (слабый кандидат, допустимая просадка, отказ при падении F1);
+* оркестрация: `skipped_no_drift` без вердикта гейта, ошибка на неизвестном
+  train-окне, импортируемость DAG без Airflow.
+
+Тесты не ходят в сеть, не обучают модель и не обращаются к MLflow
+(фикстуры — `tests/conftest.py`, реестр подменяется заглушкой `ServingModel`).
 
 ## Структура проекта
 
@@ -244,7 +560,15 @@ src/
   fairness.py        fairlearn MetricFrame: метрики по группам, DPD/DIR/EOD/EOpp
   metrics_export.py  Prometheus: gauges, /metrics, textfile, Pushgateway
   contracts.py       датаклассы DriftSummary / FairnessReport / MonitorSummary
-  pipeline.py        CLI: train / run / serve
+  pipeline.py        CLI: train / run / serve / drift-check / retrain / ab-*
+  automl.py          AutoML: PyCaret compare_models или sklearn-фолбэк
+  tracking.py        MLflow: run, параметры, метрики, графики, артефакт модели
+  registry.py        Model Registry: register / promote / load_serving_model
+  retraining.py      оркестрация: drift-гейт -> AutoML -> quality gate -> Staging
+  ab_test.py         A/B-роутер: бакетирование, журнал JSONL, Flask-приложение
+  ab_analysis.py     статистика эксперимента: chi2 / z-test / t-test, промоушен
+dags/
+  retrain_dag.py     Airflow DAG drift -> retrain (+ локальный прогон без Airflow)
 deploy/
   prometheus.yml     скрейп экспортёра (host.docker.internal:8000) + правила
   alert_rules.yml    4 группы: quality, drift, fairness, health
@@ -252,7 +576,9 @@ deploy/
   docker-compose.yml Prometheus 2.55.1 + Alertmanager 0.27.0 + Pushgateway 1.9.0
 tests/
   conftest.py        синтетические данные, сводки, fairness-отчёт
-  test_monitoring.py 37 тестов
+  test_monitoring.py 37 тестов мониторинга
+  test_mlops.py      23 теста контура переобучения и A/B
+.env.example         шаблон переменных окружения контура
 ```
 
 ## Ограничения и допущения
@@ -269,3 +595,26 @@ tests/
 * Алерты в `deploy/` не отправляют уведомлений наружу (receiver `noop`) — это
   учебный стенд; для реальных уведомлений достаточно заменить receiver в
   `alertmanager.yml` на slack/webhook/email.
+* Доля трафика A/B читается из `DZ_AB_SPLIT_PCT` при старте сервиса: чтобы перейти с
+  20/80 на 50/50, измените переменную и перезапустите `ab-serve` (из кода то же
+  делается через `ABRouter(split_pct=...)`). Смена соли `DZ_AB_SALT` открывает новый
+  эксперимент — записи старого журнала к нему не относятся, поэтому на эксперимент
+  удобно указывать отдельный `--log`.
+* `user engagement` не выделен в отдельную метрику отчёта: журнал хранит `user_id` и
+  `timestamp`, поэтому повторные/активные запросы считаются из JSONL напрямую, а
+  `DZ_AB_ENGAGEMENT_VALUE` зарезервирован для денежной оценки вовлечённости.
+* `pycaret` и `apache-airflow` не входят в `poetry.lock` (конфликт зависимостей ядра):
+  по умолчанию AutoML идёт через sklearn-фолбэк, а DAG остаётся импортируемым
+  (`dag = None`). После `poetry add --group automl pycaret` включается путь
+  `setup(log_experiment=False) → compare_models → tune_model → finalize_model`;
+  встроенный логгер PyCaret выключен намеренно: PyCaret 3.3.2 дергает приватный
+  `mlflow._active_run_stack.copy()`, а в MLflow 3.x это `ThreadLocalVariable` —
+  `setup()` падает с `AttributeError`. Вместо него кандидаты пишет
+  `automl._log_candidates()` вложенными run'ами `candidate-<model>`; если
+  PyCaret падает, `automl.search()` мягко откатывается на sklearn
+  (`fallback_on_error=True`).
+* Quality gate сравнивает кандидата с baseline-метриками модели A
+  (`artifacts/baseline_metrics.json`, создаётся `train`), а не с метриками версии из
+  Registry, поэтому гейт работает и до появления Production-версии. Если baseline-файла
+  нет, проверка просадки считается пройденной («baseline-метрики недоступны»), а
+  абсолютные пороги F1/ROC-AUC действуют всегда.

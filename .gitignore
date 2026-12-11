@@ -16,11 +16,14 @@ Thumbs.db
 # секреты и локальные настройки
 .env
 .env.*
+!.env.example
 
 # артефакты прогонов
 artifacts/
 reports/
 data/
+logs/
+mlruns/
 *.prom
 _*.log
 _*.txt

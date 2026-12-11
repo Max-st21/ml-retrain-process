@@ -1,8 +1,10 @@
+# pip-путь (альтернатива Poetry: poetry install --with dev).
+# Источник истины по версиям — pyproject.toml + poetry.lock; здесь те же диапазоны.
 # --- Ядро ---
-scikit-learn>=1.4
-lightgbm>=4.3
-pandas>=1.5
-numpy>=1.24
+scikit-learn>=1.4,<2
+lightgbm>=4.3,<5
+pandas>=2.1,<3
+numpy>=1.26,<2
 
 # --- Мониторинг дрифта ---
 evidently>=0.7,<0.8
@@ -13,8 +15,24 @@ fairlearn>=0.10
 # --- Экспорт метрик в Prometheus ---
 prometheus-client>=0.20
 
+# --- MLflow: трекинг, Model Registry, стадии Staging/Production ---
+mlflow>=2.16
+scipy>=1.11
+
+# --- A/B-роутер (Production vs Staging) ---
+flask>=3.0
+
+# --- Конфигурация из .env ---
+python-dotenv>=1.0
+
 # --- Тесты ---
 pytest>=7
+
+# --- Опционально: AutoML и оркестрация ---
+# pycaret нужен для бэкенда DZ_AUTOML_BACKEND=pycaret (без него используется sklearn-фолбэк):
+# pycaret>=3.3
+# Airflow нужен только для запуска dags/retrain_dag.py (без него: python -m dags.retrain_dag):
+# apache-airflow==2.9.3
 
 # --- Опционально: стек Prometheus + Alertmanager ---
 # поднимается отдельно: docker compose -f deploy/docker-compose.yml up -d
